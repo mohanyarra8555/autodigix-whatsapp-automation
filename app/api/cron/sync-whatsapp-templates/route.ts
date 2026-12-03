@@ -1,6 +1,10 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { timingSafeEqual } from "crypto";
+import { timingSafeEqual } from "node:crypto";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 type MetaTemplate = {
   id?: string;
@@ -58,48 +62,101 @@ function mapMetaStatus(status: string): string {
 }
 
 export async function POST(request: NextRequest) {
+  let stage = "request_started";
+
   try {
-    // 1. Verify the scheduler's secret.
+    console.log("[Template Sync] Request started.");
+
+    // 1. Verify cron authorization.
+    stage = "authentication";
+
     if (!isValidCronSecret(request)) {
+      console.error("[Template Sync] Authentication failed.");
+
       return NextResponse.json(
-        { success: false, message: "Unauthorized." },
+        {
+          success: false,
+          message: "Unauthorized.",
+        },
         { status: 401 }
       );
     }
 
-    // 2. Read server-only environment variables.
+    console.log("[Template Sync] Authentication successful.");
+
+    // 2. Check required environment variables.
+    stage = "environment_validation";
+
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const supabaseSecretKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
     const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-    const businessAccountId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    const businessAccountId =
+      process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+
     const graphApiVersion =
       process.env.WHATSAPP_GRAPH_API_VERSION || "v27.0";
 
-    if (
-      !supabaseUrl ||
-      !supabaseSecretKey ||
-      !accessToken ||
-      !businessAccountId
-    ) {
+    const missingVariables = [
+      !supabaseUrl ? "NEXT_PUBLIC_SUPABASE_URL" : null,
+      !supabaseSecretKey ? "SUPABASE_SERVICE_ROLE_KEY" : null,
+      !accessToken ? "WHATSAPP_ACCESS_TOKEN" : null,
+      !businessAccountId ? "WHATSAPP_BUSINESS_ACCOUNT_ID" : null,
+    ].filter(Boolean);
+
+    if (missingVariables.length > 0) {
+      console.error("[Template Sync] Missing environment variables:", {
+        missingVariables,
+      });
+
       return NextResponse.json(
         {
           success: false,
           message: "Required server environment variables are missing.",
+          missingVariables,
         },
         { status: 500 }
       );
     }
 
-    // 3. Create a server-only Supabase client.
-    const supabase = createClient(supabaseUrl, supabaseSecretKey, {
-      auth: {
-        autoRefreshToken: false,
-        persistSession: false,
-      },
-    });
+    // Validate Supabase URL without logging its value.
+    try {
+      const parsedSupabaseUrl = new URL(supabaseUrl!);
 
-    // 4. Read templates stored in Supabase.
-    const { data: templates, error: databaseError } = await supabase
+      if (
+        parsedSupabaseUrl.protocol !== "https:" &&
+        parsedSupabaseUrl.hostname !== "localhost"
+      ) {
+        throw new Error("Supabase URL must use HTTPS.");
+      }
+    } catch {
+      throw new Error("NEXT_PUBLIC_SUPABASE_URL is invalid.");
+    }
+
+    console.log("[Template Sync] Environment variables are present.");
+
+    // 3. Create Supabase client.
+    stage = "supabase_client_creation";
+
+    const supabase = createClient(
+      supabaseUrl!,
+      supabaseSecretKey!,
+      {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+        },
+      }
+    );
+
+    console.log("[Template Sync] Supabase client created.");
+
+    // 4. Read templates from Supabase.
+    stage = "supabase_template_read";
+
+    const {
+      data: templates,
+      error: databaseError,
+    } = await supabase
       .from("whatsapp_templates")
       .select(
         "id, name, language, category, approval_status, meta_template_id"
@@ -107,16 +164,27 @@ export async function POST(request: NextRequest) {
       .not("meta_template_id", "is", null);
 
     if (databaseError) {
-      console.error("Cron template database read failed:", databaseError);
+      console.error("[Template Sync] Supabase read failed:", {
+        code: databaseError.code,
+        message: databaseError.message,
+        details: databaseError.details,
+        hint: databaseError.hint,
+      });
 
       return NextResponse.json(
         {
           success: false,
           message: "Could not read WhatsApp templates from Supabase.",
+          diagnosticStage: stage,
+          databaseCode: databaseError.code,
         },
         { status: 500 }
       );
     }
+
+    console.log("[Template Sync] Supabase read successful.", {
+      templateCount: templates?.length || 0,
+    });
 
     if (!templates || templates.length === 0) {
       return NextResponse.json({
@@ -130,7 +198,9 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // 5. Fetch all Meta template pages.
+    // 5. Request templates from Meta.
+    stage = "meta_api_request";
+
     const firstUrl = new URL(
       `https://graph.facebook.com/${graphApiVersion}/${businessAccountId}/message_templates`
     );
@@ -139,19 +209,27 @@ export async function POST(request: NextRequest) {
       "fields",
       "id,name,language,category,status"
     );
+
     firstUrl.searchParams.set("limit", "100");
 
     let nextUrl: string | null = firstUrl.toString();
+
     const metaTemplates: MetaTemplate[] = [];
     let pageCount = 0;
 
     while (nextUrl && pageCount < 20) {
       const parsedUrl = new URL(nextUrl);
 
-      // Only follow pagination links from the expected Meta API host.
-      if (parsedUrl.hostname !== "graph.facebook.com") {
+      if (
+        parsedUrl.hostname !== "graph.facebook.com" ||
+        parsedUrl.protocol !== "https:"
+      ) {
         throw new Error("Unexpected Meta pagination URL.");
       }
+
+      console.log("[Template Sync] Requesting Meta templates.", {
+        page: pageCount + 1,
+      });
 
       const metaResponse = await fetch(nextUrl, {
         method: "GET",
@@ -164,22 +242,27 @@ export async function POST(request: NextRequest) {
       const metaData = (await metaResponse.json()) as MetaResponse;
 
       if (!metaResponse.ok || metaData.error) {
-        console.error(
-          "Cron Meta template sync failed:",
-          metaData.error?.message || metaResponse.statusText
-        );
+        console.error("[Template Sync] Meta API returned an error:", {
+          status: metaResponse.status,
+          message: metaData.error?.message || "Unknown Meta API error",
+          code: metaData.error?.code,
+          type: metaData.error?.type,
+        });
 
         return NextResponse.json(
           {
             success: false,
             message: "Meta template synchronization failed.",
+            diagnosticStage: stage,
             metaStatus: metaResponse.status,
+            metaError: metaData.error?.message || null,
           },
           { status: 502 }
         );
       }
 
       metaTemplates.push(...(metaData.data || []));
+
       nextUrl = metaData.paging?.next || null;
       pageCount++;
     }
@@ -195,7 +278,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 6. Match templates and update their status and sync timestamp.
+    console.log("[Template Sync] Meta request successful.", {
+      metaTemplateCount: metaTemplates.length,
+      pageCount,
+    });
+
+    // 6. Match templates and update their statuses.
+    stage = "supabase_template_update";
+
     const lastSyncedAt = new Date().toISOString();
 
     let updated = 0;
@@ -236,11 +326,12 @@ export async function POST(request: NextRequest) {
         .eq("meta_template_id", template.meta_template_id);
 
       if (updateError) {
-        console.error(
-          "Cron template update failed:",
-          template.id,
-          updateError
-        );
+        console.error("[Template Sync] Template update failed:", {
+          templateId: template.id,
+          code: updateError.code,
+          message: updateError.message,
+        });
+
         errors++;
         continue;
       }
@@ -252,7 +343,15 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 7. Return a summary. No WhatsApp messages are sent.
+    console.log("[Template Sync] Synchronization completed.", {
+      checked: templates.length,
+      updated,
+      unchanged,
+      notFound,
+      errors,
+    });
+
+    // No WhatsApp messages are sent by this route.
     return NextResponse.json({
       success: errors === 0,
       message: "Automatic Meta template synchronization completed.",
@@ -265,12 +364,22 @@ export async function POST(request: NextRequest) {
       messagesSent: 0,
     });
   } catch (error) {
-    console.error("Automatic Meta template sync error:", error);
+    const errorMessage =
+      error instanceof Error ? error.message : "Unknown error";
+
+    console.error("[Template Sync] Unexpected failure:", {
+      stage,
+      errorName:
+        error instanceof Error ? error.name : "UnknownError",
+      errorMessage,
+    });
 
     return NextResponse.json(
       {
         success: false,
         message: "An unexpected synchronization error occurred.",
+        diagnosticStage: stage,
+        diagnosticError: errorMessage,
       },
       { status: 500 }
     );
