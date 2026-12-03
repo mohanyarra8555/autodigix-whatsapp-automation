@@ -26,30 +26,45 @@ type MetaResponse = {
   };
 };
 
-function isValidCronSecret(request: NextRequest): boolean {
-  const expectedSecret = process.env.CRON_SECRET;
-  const authorization = request.headers.get("authorization");
+function checkCronSecret(request: NextRequest) {
+  const expectedSecret = process.env.CRON_SECRET?.trim() || "";
+  const authorization =
+    request.headers.get("authorization")?.trim() || "";
 
-  if (!expectedSecret || !authorization) {
-    return false;
-  }
+  const bearerPrefixPresent = /^Bearer\s+/i.test(authorization);
 
-  const receivedSecret = authorization.startsWith("Bearer ")
-    ? authorization.slice(7)
+  const receivedSecret = bearerPrefixPresent
+    ? authorization.replace(/^Bearer\s+/i, "").trim()
     : "";
-
-  if (!receivedSecret) {
-    return false;
-  }
 
   const expectedBuffer = Buffer.from(expectedSecret);
   const receivedBuffer = Buffer.from(receivedSecret);
 
-  if (expectedBuffer.length !== receivedBuffer.length) {
-    return false;
+  const lengthsMatch =
+    expectedBuffer.length === receivedBuffer.length;
+
+  let valid = false;
+
+  if (
+    expectedSecret.length > 0 &&
+    receivedSecret.length > 0 &&
+    lengthsMatch
+  ) {
+    valid = timingSafeEqual(expectedBuffer, receivedBuffer);
   }
 
-  return timingSafeEqual(expectedBuffer, receivedBuffer);
+  return {
+    valid,
+    diagnostics: {
+      envSecretConfigured: expectedSecret.length > 0,
+      authorizationHeaderPresent: authorization.length > 0,
+      bearerPrefixPresent,
+      expectedSecretLength: expectedBuffer.length,
+      receivedSecretLength: receivedBuffer.length,
+      lengthsMatch,
+      secretsMatch: valid,
+    },
+  };
 }
 
 function mapMetaStatus(status: string): string {
@@ -70,13 +85,20 @@ export async function POST(request: NextRequest) {
     // 1. Verify cron authorization.
     stage = "authentication";
 
-    if (!isValidCronSecret(request)) {
-      console.error("[Template Sync] Authentication failed.");
+    const authentication = checkCronSecret(request);
+
+    if (!authentication.valid) {
+      console.error(
+        "[Template Sync] Authentication failed:",
+        authentication.diagnostics
+      );
 
       return NextResponse.json(
         {
           success: false,
           message: "Unauthorized.",
+          diagnosticStage: "authentication",
+          diagnostics: authentication.diagnostics,
         },
         { status: 401 }
       );
@@ -118,7 +140,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Validate Supabase URL without logging its value.
+    // Validate Supabase URL.
     try {
       const parsedSupabaseUrl = new URL(supabaseUrl!);
 
