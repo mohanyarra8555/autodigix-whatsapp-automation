@@ -169,7 +169,7 @@ export async function POST(request: NextRequest) {
 
     console.log("[Template Sync] Supabase client created.");
 
-    // 4. Read templates from Supabase.
+    // 4. Read templates using the actual Supabase column names.
     stage = "supabase_template_read";
 
     const {
@@ -178,7 +178,7 @@ export async function POST(request: NextRequest) {
     } = await supabase
       .from("whatsapp_templates")
       .select(
-        "id, name, language, category, approval_status, meta_template_id"
+        "id, template_name, language_code, category, approval_status, meta_template_id"
       )
       .not("meta_template_id", "is", null);
 
@@ -302,7 +302,7 @@ export async function POST(request: NextRequest) {
       pageCount,
     });
 
-    // 6. Match templates and update their statuses.
+    // 6. Match templates using the actual Supabase column names.
     stage = "supabase_template_update";
 
     const lastSyncedAt = new Date().toISOString();
@@ -316,8 +316,8 @@ export async function POST(request: NextRequest) {
       const metaTemplate = metaTemplates.find(
         (item) =>
           item.id === template.meta_template_id &&
-          item.name === template.name &&
-          item.language === template.language
+          item.name === template.template_name &&
+          item.language === template.language_code
       );
 
       if (!metaTemplate) {
@@ -370,7 +370,7 @@ export async function POST(request: NextRequest) {
       errors,
     });
 
-    // No WhatsApp messages are sent by this route.
+    // This route never sends WhatsApp messages.
     return NextResponse.json({
       success: errors === 0,
       message: "Automatic Meta template synchronization completed.",
