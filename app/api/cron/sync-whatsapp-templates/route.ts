@@ -20,6 +20,10 @@ type MetaResponse = {
     message?: string;
     type?: string;
     code?: number;
+    error_subcode?: number;
+    error_user_title?: string;
+    error_user_msg?: string;
+    fbtrace_id?: string;
   };
 };
 
@@ -169,7 +173,7 @@ async function syncWhatsAppTemplates(request: NextRequest) {
 
     console.log("[Template Sync] Supabase client created.");
 
-    // 4. Read templates using the actual Supabase column names.
+    // 4. Read templates from Supabase.
     stage = "supabase_template_read";
 
     const {
@@ -259,22 +263,31 @@ async function syncWhatsAppTemplates(request: NextRequest) {
       });
 
       const metaData = (await metaResponse.json()) as MetaResponse;
+      const metaError = metaData.error;
 
-      if (!metaResponse.ok || metaData.error) {
-        console.error("[Template Sync] Meta API returned an error:", {
+      if (!metaResponse.ok || metaError) {
+        const diagnostics = {
           status: metaResponse.status,
-          message: metaData.error?.message || "Unknown Meta API error",
-          code: metaData.error?.code,
-          type: metaData.error?.type,
-        });
+          message: metaError?.message || "Unknown Meta API error",
+          code: metaError?.code ?? null,
+          type: metaError?.type ?? null,
+          subcode: metaError?.error_subcode ?? null,
+          userTitle: metaError?.error_user_title ?? null,
+          userMessage: metaError?.error_user_msg ?? null,
+          fbtraceId: metaError?.fbtrace_id ?? null,
+        };
+
+        console.error(
+          "[Template Sync] Meta API returned a detailed error:",
+          diagnostics
+        );
 
         return NextResponse.json(
           {
             success: false,
             message: "Meta template synchronization failed.",
             diagnosticStage: stage,
-            metaStatus: metaResponse.status,
-            metaError: metaData.error?.message || null,
+            metaDiagnostics: diagnostics,
           },
           { status: 502 }
         );
