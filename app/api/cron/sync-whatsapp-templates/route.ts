@@ -73,7 +73,7 @@ function mapMetaStatus(status: string): string {
   return "pending";
 }
 
-export async function POST(request: NextRequest) {
+async function syncWhatsAppTemplates(request: NextRequest) {
   let stage = "request_started";
 
   try {
@@ -403,4 +403,14 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+// Vercel Cron Jobs use GET.
+export async function GET(request: NextRequest) {
+  return syncWhatsAppTemplates(request);
+}
+
+// Keep POST support for manual testing.
+export async function POST(request: NextRequest) {
+  return syncWhatsAppTemplates(request);
 }
